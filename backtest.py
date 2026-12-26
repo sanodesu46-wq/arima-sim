@@ -2,7 +2,7 @@
 
 import csv
 import numpy as np
-from predict import HERE, FORM, features, history, run, markets
+from predict import HERE, FORM, features, history, simulate, BETA, field
 
 
 def inputs(rows):
@@ -13,7 +13,7 @@ def inputs(rows):
                 no=int(row["no"]),
                 rating=int(row["rating"] or 110),
                 mare=int(row["mare"]),
-                **features(row)
+                **features(row),
             )
         )
     races = []
@@ -23,53 +23,158 @@ def inputs(rows):
     return horses, races
 
 
+BETAS = (0.10, 0.13, 0.16, 0.20, 0.25, 0.30)
+FULL = {"fixed", "gate", "position", "pace", "stamina", "sustain", "wet"}
+CASES = {
+    "rating": set(),
+    "fixed": {"fixed"},
+    "gate": {"gate"},
+    "position": {"position"},
+    "position_pace": {"position", "pace"},
+    "stamina": {"stamina"},
+    "sustain": {"sustain"},
+    "full": FULL,
+    "full_h2h": FULL,
+    **{"no_" + k: FULL - {k} for k in sorted(FULL - {"wet"})},
+}
+
+
+def write(name, header, rows):
+    with (HERE / "results" / name).open("w", encoding="utf8", newline="") as f:
+        w = csv.writer(f, lineterminator="\n")
+        w.writerow(header)
+        w.writerows(rows)
+
+
+def estimate(horses, races, seed, **kwargs):
+    return simulate(horses, races, 20000, seed, probabilities=True, **kwargs)
+
+
 def main():
-    models = [("rating", 0), ("fixed", 0.5), ("full", 0), ("full", 0.5), ("full", 1)]
-    out = []
+    results = []
+    calibration = []
     for year in range(2015, 2026):
         rows = history(year)
         horses, races = inputs(rows)
         winner = [r["finish"] for r in rows].index("1")
-        for model, weight in models:
-            p, _ = run(horses, races, 100000, year, model=model, h2h=weight, going=0)
-            win = markets(p)["単勝"]
-            loss = -np.log(win[winner])
-            brier = sum(win**2) + 1 - 2 * win[winner]
-            out.append(
+        odds = np.array([float(r["odds"]) for r in rows])
+        market = (1 / odds) / (1 / odds).sum()
+        settings = (
+            [(k, BETA, v) for k, v in CASES.items()]
+            + [("full", b, FULL) for b in BETAS if b != BETA]
+            + [("market", 0, None)]
+        )
+        for name, beta, parts in settings:
+            if name == "market":
+                win = market
+                pace = [""] * 3
+            else:
+                win, pace = estimate(
+                    horses,
+                    races,
+                    year,
+                    components=parts,
+                    beta=beta,
+                    going=0,
+                    h2h=0.5 if name == "full_h2h" else 0,
+                )
+            selected = win * odds > 1
+            results.append(
                 [
                     year,
-                    model,
-                    weight,
+                    name,
+                    beta,
                     rows[winner]["name"],
                     rows[win.argmax()]["name"],
-                    round(win[winner], 6),
-                    round(loss, 6),
-                    round(brier, 6),
+                    win[winner],
+                    -np.log(win[winner]),
+                    sum(win**2) + 1 - 2 * win[winner],
+                    selected.sum(),
+                    odds[winner] if selected[winner] else 0,
+                    *pace,
                 ]
             )
-    with (HERE / "results/backtest.csv").open("w", encoding="utf8", newline="") as f:
-        writer = csv.writer(f, lineterminator="\n")
-        writer.writerow(
-            [
-                "年",
-                "モデル",
-                "直接対決倍率",
-                "勝馬",
-                "本命",
-                "勝馬の予測勝率",
-                "LogLoss",
-                "Brier",
+            if name == "full" and beta == BETA:
+                for i, p in enumerate(win):
+                    calibration.append((p, i == winner))
+    write(
+        "backtest.csv",
+        [
+            "year",
+            "model",
+            "beta",
+            "winner",
+            "first",
+            "p_win",
+            "log_loss",
+            "brier",
+            "stakes",
+            "return",
+            "slow",
+            "normal",
+            "fast",
+        ],
+        results,
+    )
+    summary = []
+    for start, end in [(2015, 2025), (2015, 2018), (2019, 2025)]:
+        for name, beta, _ in settings:
+            group = [
+                r for r in results if start <= r[0] <= end and r[1:3] == [name, beta]
             ]
+            stakes = sum(r[8] for r in group)
+            summary.append(
+                [
+                    f"{start}-{end}",
+                    name,
+                    beta,
+                    round(np.mean([r[6] for r in group]), 5),
+                    round(np.mean([r[7] for r in group]), 5),
+                    sum(r[3] == r[4] for r in group),
+                    stakes,
+                    round(sum(r[9] for r in group) / stakes, 4) if stakes else "",
+                ]
+            )
+    write(
+        "summary.csv",
+        [
+            "years",
+            "model",
+            "beta",
+            "log_loss",
+            "brier",
+            "wins",
+            "stakes",
+            "return_ratio",
+        ],
+        summary,
+    )
+    bins = []
+    for lo, hi in [(0, 0.03), (0.03, 0.05), (0.05, 0.10), (0.10, 1)]:
+        group = [x for x in calibration if lo <= x[0] < hi]
+        bins.append(
+            [lo, hi, len(group), sum(x[0] for x in group), sum(x[1] for x in group)]
         )
-        writer.writerows(out)
-    for m, w in models:
-        subset = [r for r in out if r[1:3] == [m, w]]
-        print(
-            m,
-            w,
-            sum(r[3] == r[4] for r in subset),
-            np.mean([r[-2:] for r in subset], axis=0),
-        )
+    write(
+        "calibration.csv",
+        ["min", "max_exclusive", "horses", "expected_wins", "wins"],
+        bins,
+    )
+    horses = field()
+    sensitivity = []
+    for pace in (None, 0, 1, 2):
+        for beta in BETAS:
+            win, _ = estimate(horses, [], 20261227, beta=beta, pace=pace)
+            sensitivity.append(
+                [
+                    beta,
+                    "auto" if pace is None else ["スロー", "平均", "ハイ"][pace],
+                    *win,
+                ]
+            )
+    write(
+        "sensitivity.csv", ["beta", "pace", *[h["name"] for h in horses]], sensitivity
+    )
 
 
 if __name__ == "__main__":

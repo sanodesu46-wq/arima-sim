@@ -11,7 +11,7 @@ HERE = Path(__file__).parent
 PACES, GOINGS = ["スロー", "平均", "ハイ"], ["良", "稍重", "重"]
 
 # ---- 仮定値(根拠はREADME)。検証済みの係数ではなく、人が決めた値 ----
-BETA = 0.13  # レーティング1ポイントの効き
+BETA = 0.16  # レーティング1ポイントの効き
 MARE_ALLOWANCE = 4  # 牝馬の斤量2kg差ぶん
 H2H_SIGMA = 0.5  # 対戦成績で強さを動かす幅
 GOING_PROB = [0.30, 0.60, 0.10]
@@ -52,7 +52,7 @@ def jockey_effect(horses):
     return eff - 0.08 * np.array([h["jockey_change"] for h in horses])
 
 
-FORM = ("takara", "kikka", "jc")
+FORM = ("takara", "kikka", "jc", "haruten", "derby", "shuka")
 
 
 def history(year):
@@ -69,15 +69,25 @@ def features(row):
     def position(i):
         return np.mean([(v[i] - 1) / (v[1] - 1) for v in corners]) if corners else 0.5
 
-    # 2角からゴールまでの進出と4角以降の失速を区別
-    sustain = sum((v[3] - v[0] - max(0, v[0] - v[5])) / v[1] for v in corners)
-    distance = performance.get("takara", 0) + performance.get("jc", 0)
+    # 4角までの進出、直線の順位変動、前方維持を別々に集計。
+    # 先頭を維持した場合も評価し、同じ後退は一度しか数えない。
+    scale = 1 + len(corners)
+    move = sum((v[3] - v[5]) / (v[1] - 1) for v in corners) / scale
+    finish = sum((v[5] - v[0]) / (v[1] - 1) for v in corners) / scale
+    hold = (
+        sum(max(0, 1 - 2 * (max(v[3], v[5], v[0]) - 1) / (v[1] - 1)) for v in corners)
+        / scale
+    )
+    long_runs = [performance[k] for k in ("haruten", "kikka") if k in runs]
+    early = position(2)
     return dict(
-        pos_early=position(2),
+        pos_early=early,
         pos_corner4=position(5),
-        distance=distance / 2,
-        stamina=performance.get("kikka", 0),
-        sustain=sustain / (1 + len(corners)),
+        unknown_position=not corners,
+        style="逃げ" if early <= 0.08 else "その他",
+        distance=performance.get("takara", 0),
+        stamina=sum(long_runs) / (1 + len(long_runs)),
+        sustain=0.35 * move + 0.45 * finish + 0.20 * hold,
         recent=performance.get("jc", 0),
     )
 
@@ -91,6 +101,7 @@ def field(day=None):
     for h in horses:
         for key, value in features(rows[h["name"]]).items():
             h.setdefault(key, value)
+        h["unknown_position"] = False  # entries.json に脚質・位置の指定あり
         for key, value in day.get(str(h["no"]), {}).items():
             if (
                 key
@@ -113,20 +124,38 @@ def field(day=None):
     return horses
 
 
-def simulate(horses, races, sims, seed, going=None, pace=None, model="full", h2h=0.5):
+def simulate(
+    horses,
+    races,
+    sims,
+    seed,
+    going=None,
+    pace=None,
+    model="full",
+    h2h=0,
+    beta=BETA,
+    components=None,
+    probabilities=False,
+):
     col = lambda k: np.array([h.get(k, 0) for h in horses], float)
     gate, early, corner = map(col, ("no", "pos_early", "pos_corner4"))
-    prior = BETA * (col("rating") + MARE_ALLOWANCE * col("mare"))
+    prior = beta * (col("rating") + MARE_ALLOWANCE * col("mare"))
     prior -= np.log(np.exp(prior).sum())
     strength = prior.copy()
-    if model != "rating":
+    if components is None:
+        components = {
+            "rating": set(),
+            "fixed": {"fixed"},
+            "full": {"fixed", "gate", "position", "pace", "stamina", "sustain", "wet"},
+        }[model]
+    if "fixed" in components:
         if h2h:
             strength = fit_strength(prior, [(w * h2h, o) for w, o in races])
         if "jockey_rides" in horses[0]:
             strength += 0.5 * (jockey_effect(horses) + col("nakayama"))
         strength += col("workout") + col("rotation_age")
         strength += (
-            0.05 * col("distance") + 0.03 * col("recent") + 0.04 * col("pedigree")
+            0.02 * col("distance") + 0.02 * col("recent") + 0.04 * col("pedigree")
         )
         strength += 0.08 * (
             col("tight") + col("hill") + col("body") + col("paddock") - col("fatigue")
@@ -136,30 +165,52 @@ def simulate(horses, races, sims, seed, going=None, pace=None, model="full", h2h
     gd = rng.choice(3, sims, p=GOING_PROB)
     if going is not None:
         gd.fill(going)
-    e = np.clip(early + rng.normal(0, 0.08, shape) + 0.004 * (gate - 8.5), 0, 1)
-    c = np.clip(corner + 0.6 * (e - early) + rng.normal(0, 0.07, shape), 0, 1)
-    # 逃げ宣言と発馬から先頭争いに加わる頭数を抽選
-    front = np.array([h.get("style") == "逃げ" for h in horses])
+    # 通過順の欠測は毎試行で分位を抽選。序盤と4角の相関を保つ。
+    unknown = col("unknown_position").astype(bool)
+    start = np.where(unknown, rng.random(shape), early)
+    turn = np.where(unknown, start, corner)
+    offset = 0.004 * (gate - 8.5) if "gate" in components else 0
+    e = np.clip(start + rng.normal(0, 0.08, shape) + offset, 0, 1)
+    c = np.clip(turn + 0.6 * (e - start) + rng.normal(0, 0.07, shape), 0, 1)
+    front = np.where(unknown, start <= 0.08, [h.get("style") == "逃げ" for h in horses])
     challengers = (e < 0.18) & (rng.random(shape) < np.where(front, 0.85, 0.35))
     pressure = challengers.sum(1) + rng.normal(0, 0.85, sims)
     pc = np.digitize(pressure, [1.15, 2.5])
     if pace is not None:
         pc.fill(pace)
-    score = strength + rng.gumbel(size=shape)
-    if model == "full":
-        bias = PACE_EFFECT[pc, None] + rng.normal(0, 0.3, (sims, 1))
+    # 各比較で共通の乱数を使用
+    bias_noise = rng.normal(0, 0.3, (sims, 1))
+    blocked = rng.random(shape)
+    score = np.broadcast_to(strength, shape).copy()
+    if "position" in components:
+        bias = (
+            PACE_EFFECT[pc, None] + bias_noise
+            if "pace" in components
+            else PACE_EFFECT[1]
+        )
         score += bias * (0.5 - 0.5 * (e + c))
+        score -= 0.10 * np.maximum(e - c, 0)
+    if "pace" in components:
+        score -= 0.08 * challengers * (pc[:, None] == 2)
+    if "gate" in components:
         wide = np.maximum(gate - 10, 0) / 6
         score -= 0.12 * wide * (1 - e) * (1 - 0.4 * col("tight"))
         score -= 0.06 * INNER_SCALE[gd, None] * (gate <= 4)
-        trapped = np.where((gate <= 6) & (early >= 0.7), 0.15, 0.04)
-        score -= 0.7 * (rng.random(shape) < trapped)
+        score -= 0.7 * (blocked < np.where((gate <= 6) & (start >= 0.7), 0.15, 0.04))
+    if "wet" in components:
         score += 0.5 * WET_SCALE[gd, None] * col("wet")
-        effort = 0.4 + 0.35 * pc[:, None] + 0.25 * WET_SCALE[gd, None]
-        score += effort * (
-            0.09 * col("stamina") + 0.16 * col("sustain") - 0.10 * np.maximum(e - c, 0)
-        )
-        score -= 0.08 * challengers * (pc[:, None] == 2)
+    effort = 0.4 + 0.35 * pc[:, None] + 0.25 * WET_SCALE[gd, None]
+    if "stamina" in components:
+        score += effort * 0.09 * col("stamina")
+    if "sustain" in components:
+        score += effort * 0.12 * col("sustain")
+    if probabilities:
+        # Gumbel最大値の選択確率を条件付きで積分。単勝評価の乱数誤差を削減。
+        weights = np.exp(score - score.max(1, keepdims=True))
+        return (weights / weights.sum(1, keepdims=True)).mean(0), np.bincount(
+            pc, minlength=3
+        ) / sims
+    score += rng.gumbel(size=shape)
     return np.argsort(-score, 1), pc, gd
 
 
@@ -192,8 +243,8 @@ def markets(p):
     }
 
 
-def value_bets(markets, odds):
-    bets = []
+def diagnostics(markets, odds, sims):
+    seen = set()
     for kind, quotes in odds.items():
         if kind == "連対":
             raise ValueError(kind)
@@ -209,10 +260,16 @@ def value_bets(markets, odds):
                 or price < 1
             ):
                 raise ValueError(key)
-            ev = table[idx] * price - 1
-            if ev > 0:
-                bets.append((ev, kind, key))
-    return sorted(bets, reverse=True)
+            canonical = (kind, tuple(sorted(idx)) if table.ndim == 2 else idx)
+            if canonical in seen:
+                raise ValueError("重複した組み合わせ")
+            seen.add(canonical)
+            prob = table[idx]
+            hits = round(prob * sims)
+            ev = prob * price - 1 if hits >= 30 else None
+            yield kind, key, prob, 1 / price, np.sqrt(
+                prob * (1 - prob) / sims
+            ), hits, ev
 
 
 def main():
@@ -221,14 +278,17 @@ def main():
     ap.add_argument("--seed", type=int, default=20261227)
     ap.add_argument("--going", choices=GOINGS)
     ap.add_argument("--pace", choices=PACES)
-    ap.add_argument("--h2h", type=float, choices=[0, 0.5, 1], default=0.5)
+    ap.add_argument("--h2h", type=float, choices=[0, 0.5, 1], default=0)
     ap.add_argument(
         "--ticket", choices=["単勝", "複勝", "馬連", "ワイド", "3連単"], default="単勝"
     )
     ap.add_argument("--save", action="store_true")
     ap.add_argument("--day", type=Path)
     ap.add_argument("--odds", type=Path)
+    ap.add_argument("--beta", type=float, default=BETA)
     a = ap.parse_args()
+    if not 0.1 <= a.beta <= 0.3:
+        ap.error("beta は 0.10〜0.30")
     read = lambda path: json.loads(path.read_text(encoding="utf8")) if path else {}
     horses = field(read(a.day))
     races = [
@@ -247,6 +307,7 @@ def main():
         sims,
         a.seed,
         h2h=a.h2h,
+        beta=a.beta,
         going=GOINGS.index(a.going) if a.going else None,
         pace=PACES.index(a.pace) if a.pace else None,
     )
@@ -281,10 +342,20 @@ def main():
                 f"{table.flat[j]:.5%}",
             )
     if odds:
-        bets = value_bets(m, odds)
-        print("期待収益率が正の候補", len(bets))
-        for ev, k, key in bets:
-            print(k, key, f"{ev:+.2%}")
+        print(
+            "将来の収益性は未検証。過去11年の標準設定は単勝回収率約6%。購入推奨ではありません。標準誤差は抽選のばらつきのみ。"
+        )
+        print("券種 組 確率 損益分岐確率 標準誤差 出現回数 期待収益率")
+        for k, key, prob, threshold, se, hits, ev in diagnostics(m, odds, sims):
+            print(
+                k,
+                key,
+                f"{prob:.5%}",
+                f"{threshold:.5%}",
+                f"{se:.5%}",
+                hits,
+                "非表示（30回未満）" if ev is None else f"{ev:+.2%}",
+            )
     if a.save:
         (HERE / "results").mkdir(exist_ok=True)
         with (HERE / "results/win_rates.csv").open(

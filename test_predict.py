@@ -10,7 +10,9 @@ class TestForecast(unittest.TestCase):
             rows = p.history(year)
             self.assertEqual(sum(r["finish"] == "1" for r in rows), 1)
             self.assertEqual(len(rows), 15 if year == 2024 else 16)
-            self.assertEqual(inputs(rows), inputs([dict(r, finish="") for r in rows]))
+            self.assertEqual(
+                inputs(rows), inputs([dict(r, finish="", odds="") for r in rows])
+            )
         for h, r in zip(p.field(), p.history(2026), strict=True):
             self.assertEqual((h["name"], h["rating"]), (r["name"], int(r["rating"])))
 
@@ -30,10 +32,41 @@ class TestForecast(unittest.TestCase):
         ]:
             self.assertAlmostEqual(m[k].sum(), n)
         np.testing.assert_allclose(m["ワイド"].sum(1), 2 * m["複勝"])
-        bets = p.value_bets(m, {"単勝": {"1": 100, "2": 1}})
-        self.assertEqual([b[2] for b in bets], ["1"])
+        quotes = list(p.diagnostics(m, {"単勝": {"1": 100, "2": 1}}, 25001))
+        self.assertGreater(quotes[0][-1], 0)
+        self.assertLess(quotes[1][-1], 0)
+        self.assertIsNone(next(p.diagnostics(m, {"3連単": {"1-2-3": 50}}, 10))[-1])
         with self.assertRaises(ValueError):
-            p.value_bets(m, {"馬連": {"1-1": 20}})
+            list(p.diagnostics(m, {"馬連": {"1-1": 20}}, 25001))
+
+    def test_form(self):
+        blank = dict.fromkeys(p.FORM, "")
+        self.assertTrue(p.features(blank)["unknown_position"])
+        lead = p.features(dict(blank, haruten="1/15/1/1/1/1"))
+        self.assertGreater(lead["sustain"], 0)
+        self.assertGreater(lead["stamina"], 0)
+        fade = p.features(dict(blank, jc="11/11/1/1/1/1"))
+        self.assertAlmostEqual(fade["sustain"], -0.45 / 2)
+        self.assertEqual(fade["distance"], 0)
+        self.assertEqual(lead["style"], "逃げ")
+
+    def test_history(self):
+        for year in range(2015, 2027):
+            for row in p.history(year):
+                if year < 2026:
+                    self.assertGreaterEqual(float(row["odds"]), 1)
+                for k in p.FORM:
+                    if row[k]:
+                        rank, n, *positions = map(int, row[k].split("/"))
+                        self.assertEqual(len(positions), 4)
+                        self.assertTrue(all(1 <= i <= n for i in [rank, *positions]))
+
+    def test_conditional(self):
+        horses = p.field()
+        prob, _ = p.simulate(horses, [], 25000, 42, probabilities=True)
+        counts, _ = p.run(horses, [], 25000, 42)
+        np.testing.assert_allclose(prob, p.markets(counts)["単勝"], atol=0.009)
+        self.assertAlmostEqual(sum(prob), 1)
 
     def test_pressure(self):
         horses = p.field()
