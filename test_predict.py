@@ -1,15 +1,15 @@
 import unittest
 import numpy as np
 import predict as p
-from backtest import inputs
+from backtest import inputs, scenarios
 
 
 class TestForecast(unittest.TestCase):
     def test_years(self):
-        for year in range(2015, 2026):
+        for year in range(2010, 2026):
             rows = p.history(year)
             self.assertEqual(sum(r["finish"] == "1" for r in rows), 1)
-            self.assertEqual(len(rows), 15 if year == 2024 else 16)
+            self.assertEqual(len(rows), {2010: 15, 2011: 13, 2024: 15}.get(year, 16))
             self.assertEqual(
                 inputs(rows), inputs([dict(r, finish="", odds="") for r in rows])
             )
@@ -51,7 +51,7 @@ class TestForecast(unittest.TestCase):
         self.assertEqual(lead["style"], "逃げ")
 
     def test_history(self):
-        for year in range(2015, 2027):
+        for year in range(2010, 2027):
             for row in p.history(year):
                 if year < 2026:
                     self.assertGreaterEqual(float(row["odds"]), 1)
@@ -67,6 +67,15 @@ class TestForecast(unittest.TestCase):
         counts, _ = p.run(horses, [], 25000, 42)
         np.testing.assert_allclose(prob, p.markets(counts)["単勝"], atol=0.009)
         self.assertAlmostEqual(sum(prob), 1)
+
+    def test_scenarios(self):
+        horses = p.field()
+        rows = list(scenarios(horses, 500))
+        self.assertEqual(len({tuple(r[:3]) for r in rows}), 32)
+        for row in rows:
+            self.assertAlmostEqual(sum(row[4:]), 1)
+            self.assertEqual(row[3], horses[np.argmax(row[4:])]["name"])
+        self.assertNotEqual(rows[0][4:], rows[1][4:])
 
     def test_pressure(self):
         horses = p.field()

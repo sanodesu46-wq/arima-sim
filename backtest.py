@@ -2,7 +2,18 @@
 
 import csv
 import numpy as np
-from predict import HERE, FORM, features, history, simulate, BETA, field
+from predict import (
+    HERE,
+    FORM,
+    features,
+    history,
+    simulate,
+    BETA,
+    field,
+    direct_races,
+    PACES,
+    GOINGS,
+)
 
 
 def inputs(rows):
@@ -50,10 +61,35 @@ def estimate(horses, races, seed, **kwargs):
     return simulate(horses, races, 20000, seed, probabilities=True, **kwargs)
 
 
+def scenarios(horses, sims=60000):
+    """同じ乱数で馬場・ペース・直接対決だけを切り替える。"""
+    races = direct_races()
+    for going in (None, 0, 1, 2):
+        for pace in (None, 0, 1, 2):
+            for weight in (0, 0.5):
+                win, _ = simulate(
+                    horses,
+                    races,
+                    sims,
+                    20261227,
+                    going=going,
+                    pace=pace,
+                    h2h=weight,
+                    probabilities=True,
+                )
+                yield [
+                    "auto" if going is None else GOINGS[going],
+                    "auto" if pace is None else PACES[pace],
+                    weight,
+                    horses[win.argmax()]["name"],
+                    *win,
+                ]
+
+
 def main():
     results = []
     calibration = []
-    for year in range(2015, 2026):
+    for year in range(2010, 2026):
         rows = history(year)
         horses, races = inputs(rows)
         winner = [r["finish"] for r in rows].index("1")
@@ -117,7 +153,13 @@ def main():
         results,
     )
     summary = []
-    for start, end in [(2015, 2025), (2015, 2018), (2019, 2025)]:
+    for start, end in [
+        (2010, 2025),
+        (2010, 2014),
+        (2015, 2025),
+        (2015, 2018),
+        (2019, 2025),
+    ]:
         for name, beta, _ in settings:
             group = [
                 r for r in results if start <= r[0] <= end and r[1:3] == [name, beta]
@@ -161,6 +203,11 @@ def main():
         bins,
     )
     horses = field()
+    write(
+        "scenarios.csv",
+        ["馬場", "ペース", "直接対決倍率", "首位", *[h["name"] for h in horses]],
+        scenarios(horses),
+    )
     sensitivity = []
     for pace in (None, 0, 1, 2):
         for beta in BETAS:

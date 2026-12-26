@@ -272,6 +272,12 @@ def diagnostics(markets, odds, sims):
             ), hits, ev
 
 
+def direct_races():
+    return [
+        (r["weight"], [n - 1 for n in r["order"]]) for r in load("head_to_head.json")
+    ]
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--sims", type=int)
@@ -291,9 +297,7 @@ def main():
         ap.error("beta は 0.10〜0.30")
     read = lambda path: json.loads(path.read_text(encoding="utf8")) if path else {}
     horses = field(read(a.day))
-    races = [
-        (r["weight"], [n - 1 for n in r["order"]]) for r in load("head_to_head.json")
-    ]
+    races = direct_races()
     odds = read(a.odds)
     sizes = {"馬連": 500000, "ワイド": 500000, "3連単": 1000000}
     sims = (
@@ -310,6 +314,9 @@ def main():
         beta=a.beta,
         going=GOINGS.index(a.going) if a.going else None,
         pace=PACES.index(a.pace) if a.pace else None,
+    )
+    print(
+        f"β={a.beta:g} 直接対決倍率={a.h2h:g}（設定で首位が変わります。比較は results/scenarios.csv）"
     )
     m = markets(p)
     print(sims, "回", dict(zip(PACES, pace.round(4).tolist())))
@@ -343,7 +350,7 @@ def main():
             )
     if odds:
         print(
-            "将来の収益性は未検証。過去11年の標準設定は単勝回収率約6%。購入推奨ではありません。標準誤差は抽選のばらつきのみ。"
+            "将来の収益性は未検証。過去16年の標準設定は単勝回収率4.32%。購入推奨ではありません。標準誤差は抽選のばらつきのみ。"
         )
         print("券種 組 確率 損益分岐確率 標準誤差 出現回数 期待収益率")
         for k, key, prob, threshold, se, hits, ev in diagnostics(m, odds, sims):
