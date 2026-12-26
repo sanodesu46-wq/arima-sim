@@ -10,8 +10,8 @@ import numpy as np
 HERE = Path(__file__).parent
 PACES, GOINGS = ["スロー", "平均", "ハイ"], ["良", "稍重", "重"]
 
-# ---- 仮定値(根拠はREADME)。検証済みの係数ではなく、人が決めた値 ----
-BETA = 0.16  # レーティング1ポイントの効き
+# ---- 仮定値(根拠はREADME)。βは他GⅠで選定、他の係数は手動 ----
+BETA = 0.20  # レーティング1ポイントの効き
 MARE_ALLOWANCE = 4  # 牝馬の斤量2kg差ぶん
 H2H_SIGMA = 0.5  # 対戦成績で強さを動かす幅
 GOING_PROB = [0.30, 0.60, 0.10]
@@ -316,7 +316,7 @@ def main():
         pace=PACES.index(a.pace) if a.pace else None,
     )
     print(
-        f"β={a.beta:g} 直接対決倍率={a.h2h:g}（設定で首位が変わります。比較は results/scenarios.csv）"
+        f"β={a.beta:g} 直接対決倍率={a.h2h:g}（条件別の勝率は results/scenarios.csv）"
     )
     m = markets(p)
     print(sims, "回", dict(zip(PACES, pace.round(4).tolist())))
@@ -350,8 +350,12 @@ def main():
             )
     if odds:
         print(
-            "将来の収益性は未検証。過去16年の標準設定は単勝回収率4.32%。購入推奨ではありません。標準誤差は抽選のばらつきのみ。"
+            "将来の収益性は未検証。有馬記念16戦の標準設定の単勝回収率は4.75%。購入推奨ではありません。標準誤差は抽選のばらつきのみ。"
         )
+        if "単勝" in odds:
+            print(
+                "他GⅠの評価30戦では、単勝50倍以上の235頭は標準設定で計7.65勝の予測に対して実績0勝。"
+            )
         print("券種 組 確率 損益分岐確率 標準誤差 出現回数 期待収益率")
         for k, key, prob, threshold, se, hits, ev in diagnostics(m, odds, sims):
             print(
